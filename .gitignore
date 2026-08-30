@@ -1,0 +1,9 @@
+# Local source copies and deployment-specific files
+/common/
+/tools/
+/90-decode-priority.conf
+
+# Build output
+/build*/
+*.log
+*.json
