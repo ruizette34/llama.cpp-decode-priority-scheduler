@@ -1,0 +1,229 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 0a479c6aa..4bcb3ebff 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2564,6 +2564,54 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.cont_batching = value;
+         }
+     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CONT_BATCHING"));
++    add_opt(common_arg(
++        {"--decode-priority"},
++        {"--no-decode-priority"},
++        string_format("prioritize active decode slots and time-slice prompt prefill (default: %s)", params.decode_priority ? "enabled" : "disabled"),
++        [](common_params & params, bool value) {
++            params.decode_priority = value;
++        }
++    ).set_env("LLAMA_ARG_DECODE_PRIORITY").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--decode-priority-steps"}, "N",
++        string_format("decode-only scheduler iterations after each mixed prefill batch (default: %d)", params.decode_priority_steps),
++        [](common_params & params, int value) {
++            if (value < 1) {
++                throw std::invalid_argument("decode-priority-steps must be positive");
++            }
++            params.decode_priority_steps = value;
++        }
++    ).set_env("LLAMA_ARG_DECODE_PRIORITY_STEPS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--decode-priority-prefill"}, "N",
++        string_format("maximum prompt tokens admitted while decode slots are active (default: %d)", params.decode_priority_prefill),
++        [](common_params & params, int value) {
++            if (value < 1) {
++                throw std::invalid_argument("decode-priority-prefill must be positive");
++            }
++            params.decode_priority_prefill = value;
++        }
++    ).set_env("LLAMA_ARG_DECODE_PRIORITY_PREFILL").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--decode-priority-prefill-min"}, "N",
++        string_format("minimum adaptive prompt tokens admitted while decode slots are active (default: %d)", params.decode_priority_prefill_min),
++        [](common_params & params, int value) {
++            if (value < 1) {
++                throw std::invalid_argument("decode-priority-prefill-min must be positive");
++            }
++            params.decode_priority_prefill_min = value;
++        }
++    ).set_env("LLAMA_ARG_DECODE_PRIORITY_PREFILL_MIN").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--decode-priority-loss-pct"}, "N",
++        string_format("target upper bound for generation throughput loss from prompt work, in percent (default: %d)", params.decode_priority_loss_pct),
++        [](common_params & params, int value) {
++            if (value < 1 || value > 90) {
++                throw std::invalid_argument("decode-priority-loss-pct must be between 1 and 90");
++            }
++            params.decode_priority_loss_pct = value;
++        }
++    ).set_env("LLAMA_ARG_DECODE_PRIORITY_LOSS_PCT").set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
+         {"-mm", "--mmproj"}, "FILE",
+         "path to a multimodal projector file. see tools/mtmd/README.md\n"
+diff --git a/common/common.h b/common/common.h
+index de49dac9f..d4d83ba5b 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -614,6 +614,11 @@ struct common_params {
+     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
+     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
++    bool    decode_priority     = false; // protect active decode slots from prompt-prefill interference
++    int32_t decode_priority_steps   = 16; // decode-only scheduler iterations after a mixed prefill batch
++    int32_t decode_priority_prefill = 64; // max prompt tokens admitted in a mixed prefill batch
++    int32_t decode_priority_prefill_min = 32; // minimum adaptive prompt slice
++    int32_t decode_priority_loss_pct = 10; // target upper bound for generation throughput loss
+ 
+     std::string hostname      = "127.0.0.1";
+     std::string public_path   = "";                                                                         // NOLINT
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 1293c8640..0a30f1886 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -863,6 +863,9 @@ private:
+     int trace = 0;
+     int slots_debug = 0;
+     int n_empty_consecutive = 0;
++    int decode_priority_steps_remaining = 0;
++    std::map<int64_t, double> decode_priority_decode_us_ewma;
++    double decode_priority_prefill_us_per_token_ewma = 0.0;
+ 
+     std::unique_ptr<server_prompt_cache> prompt_cache;
+ 
+@@ -3034,15 +3037,64 @@ private:
+         int32_t n_batch  = llama_n_batch(ctx_tgt);
+         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+ 
++        bool allow_pending_prompts = true;
++        int32_t prompt_batch_limit = n_batch;
++        bool fair_share_pending_prompts = false;
++
++        if (params_base.decode_priority && !generating.empty()) {
++            if (decode_priority_steps_remaining > 0) {
++                allow_pending_prompts = false;
++                decode_priority_steps_remaining--;
++            } else {
++                int32_t prompt_budget = params_base.decode_priority_prefill;
++                const int64_t decode_key = (int64_t(generating.size()) << 32) | uint32_t(batch.size());
++                const auto baseline = decode_priority_decode_us_ewma.find(decode_key);
++
++                if (baseline != decode_priority_decode_us_ewma.end() &&
++                    decode_priority_prefill_us_per_token_ewma > 0.0) {
++                    const double loss = params_base.decode_priority_loss_pct / 100.0;
++                    const double baseline_window_us = baseline->second * (params_base.decode_priority_steps + 1);
++                    const double prompt_budget_us = baseline_window_us * loss / (1.0 - loss);
++                    prompt_budget = int32_t(prompt_budget_us / decode_priority_prefill_us_per_token_ewma);
++                } else {
++                    // Conservative start until a matching decode-only batch and a mixed batch have been measured.
++                    const int32_t n_gen = std::max<int32_t>(1, generating.size());
++                    prompt_budget = params_base.decode_priority_prefill / (n_gen * n_gen);
++                }
++
++                prompt_budget = std::clamp(
++                    prompt_budget,
++                    std::min(params_base.decode_priority_prefill_min, params_base.decode_priority_prefill),
++                    params_base.decode_priority_prefill);
++                prompt_batch_limit = std::min(
++                    n_batch,
++                    batch.size() + prompt_budget);
++                fair_share_pending_prompts = true;
++                decode_priority_steps_remaining = params_base.decode_priority_steps;
++            }
++        } else if (generating.empty()) {
++            decode_priority_steps_remaining = 0;
++        }
++
+         auto & alora_scale       = batch.alora_scale;
+         auto & alora_disabled_id = batch.alora_disabled_id;
+ 
+         // next, batch any pending prompts without exceeding n_batch
+-        if (params_base.cont_batching || batch.size() == 0) {
++        if (allow_pending_prompts && (params_base.cont_batching || batch.size() == 0)) {
+             bool add_ok = true; // false means the batch is full, skip remaining slots
++            int32_t pending_prompt_slots = 0;
++
++            if (fair_share_pending_prompts) {
++                for (const auto & slot : slots) {
++                    if (slot.is_processing() &&
++                        (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED)) {
++                        pending_prompt_slots++;
++                    }
++                }
++            }
+ 
+             iterate(slots, [&](server_slot & slot) {
+-                if (!add_ok || batch.size() >= n_batch) {
++                if (!add_ok || batch.size() >= prompt_batch_limit) {
+                     return; // batch is full, skip remaining slots
+                 }
+ 
+@@ -3067,6 +3119,16 @@ private:
+ 
+                     // used to determine the number of tokens added to the batch for the current slot
+                     const auto n_tokens_prev = batch.size();
++                    int32_t slot_prompt_batch_limit = prompt_batch_limit;
++
++                    if (fair_share_pending_prompts && pending_prompt_slots > 0) {
++                        const int32_t budget_remaining = prompt_batch_limit - batch.size();
++                        const int32_t slot_quota = std::max<int32_t>(
++                            1,
++                            (budget_remaining + pending_prompt_slots - 1) / pending_prompt_slots);
++                        slot_prompt_batch_limit = std::min(prompt_batch_limit, batch.size() + slot_quota);
++                        pending_prompt_slots--;
++                    }
+ 
+                     // TODO: maybe move branch to outside of this loop in the future
+                     if (slot.state == SLOT_STATE_STARTED) {
+@@ -3451,7 +3513,7 @@ private:
+                     const auto last_user_pos = spans.last_user_message_pos();
+ 
+                     // add prompt tokens for processing in the current batch
+-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
++                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < slot_prompt_batch_limit) {
+                         // get next token to process
+                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
+                         if (cur_tok == LLAMA_TOKEN_NULL) {
+@@ -3579,6 +3641,19 @@ private:
+ 
+         metrics_pre_decode();
+ 
++        int32_t n_prompt_tokens_batch = 0;
++        int32_t n_decode_tokens_batch = 0;
++        std::set<int32_t> decode_slot_ids;
++
++        for (int i = off; i < off + batch_view.n_tokens; ++i) {
++            if (batch.tokens[i].is_prompt) {
++                n_prompt_tokens_batch++;
++            } else {
++                n_decode_tokens_batch++;
++                decode_slot_ids.insert(batch.tokens[i].id_slot);
++            }
++        }
++
+         if (batch.size() == 0) {
+             SRV_WRN("%s", "no tokens to decode\n");
+ 
+@@ -3666,6 +3741,26 @@ private:
+         } else {
+             // success, apply batch metrics
+             metrics_post_decode(off, batch_view.n_tokens, has_output);
++
++            if (params_base.decode_priority && has_output && n_decode_tokens_batch > 0) {
++                const double elapsed_us = ggml_time_us() - t_decode_start;
++                const int64_t decode_key = (int64_t(decode_slot_ids.size()) << 32) | uint32_t(n_decode_tokens_batch);
++
++                if (n_prompt_tokens_batch == 0) {
++                    auto & baseline_us = decode_priority_decode_us_ewma[decode_key];
++                    baseline_us = baseline_us == 0.0 ? elapsed_us : 0.85 * baseline_us + 0.15 * elapsed_us;
++                } else {
++                    const auto baseline = decode_priority_decode_us_ewma.find(decode_key);
++                    if (baseline != decode_priority_decode_us_ewma.end() && elapsed_us > baseline->second) {
++                        const double sample_us_per_token =
++                            (elapsed_us - baseline->second) / n_prompt_tokens_batch;
++                        decode_priority_prefill_us_per_token_ewma =
++                            decode_priority_prefill_us_per_token_ewma == 0.0
++                                ? sample_us_per_token
++                                : 0.75 * decode_priority_prefill_us_per_token_ewma + 0.25 * sample_us_per_token;
++                    }
++                }
++            }
+         }
+ 
+         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
