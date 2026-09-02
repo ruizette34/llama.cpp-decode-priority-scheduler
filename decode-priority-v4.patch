@@ -1,0 +1,441 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 0a479c6aa..4bcb3ebff 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2564,6 +2564,54 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.cont_batching = value;
+         }
+     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CONT_BATCHING"));
++    add_opt(common_arg(
++        {"--decode-priority"},
++        {"--no-decode-priority"},
++        string_format("prioritize active decode slots and time-slice prompt prefill (default: %s)", params.decode_priority ? "enabled" : "disabled"),
++        [](common_params & params, bool value) {
++            params.decode_priority = value;
++        }
++    ).set_env("LLAMA_ARG_DECODE_PRIORITY").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--decode-priority-steps"}, "N",
++        string_format("decode-only scheduler iterations after each mixed prefill batch (default: %d)", params.decode_priority_steps),
++        [](common_params & params, int value) {
++            if (value < 1) {
++                throw std::invalid_argument("decode-priority-steps must be positive");
++            }
++            params.decode_priority_steps = value;
++        }
++    ).set_env("LLAMA_ARG_DECODE_PRIORITY_STEPS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--decode-priority-prefill"}, "N",
++        string_format("maximum prompt tokens admitted while decode slots are active (default: %d)", params.decode_priority_prefill),
++        [](common_params & params, int value) {
++            if (value < 1) {
++                throw std::invalid_argument("decode-priority-prefill must be positive");
++            }
++            params.decode_priority_prefill = value;
++        }
++    ).set_env("LLAMA_ARG_DECODE_PRIORITY_PREFILL").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--decode-priority-prefill-min"}, "N",
++        string_format("minimum adaptive prompt tokens admitted while decode slots are active (default: %d)", params.decode_priority_prefill_min),
++        [](common_params & params, int value) {
++            if (value < 1) {
++                throw std::invalid_argument("decode-priority-prefill-min must be positive");
++            }
++            params.decode_priority_prefill_min = value;
++        }
++    ).set_env("LLAMA_ARG_DECODE_PRIORITY_PREFILL_MIN").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--decode-priority-loss-pct"}, "N",
++        string_format("target upper bound for generation throughput loss from prompt work, in percent (default: %d)", params.decode_priority_loss_pct),
++        [](common_params & params, int value) {
++            if (value < 1 || value > 90) {
++                throw std::invalid_argument("decode-priority-loss-pct must be between 1 and 90");
++            }
++            params.decode_priority_loss_pct = value;
++        }
++    ).set_env("LLAMA_ARG_DECODE_PRIORITY_LOSS_PCT").set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
+         {"-mm", "--mmproj"}, "FILE",
+         "path to a multimodal projector file. see tools/mtmd/README.md\n"
+diff --git a/common/common.h b/common/common.h
+index de49dac9f..d4d83ba5b 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -614,6 +614,11 @@ struct common_params {
+     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
+     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
++    bool    decode_priority     = false; // protect active decode slots from prompt-prefill interference
++    int32_t decode_priority_steps   = 16; // decode-only scheduler iterations after a mixed prefill batch
++    int32_t decode_priority_prefill = 64; // max prompt tokens admitted in a mixed prefill batch
++    int32_t decode_priority_prefill_min = 32; // minimum adaptive prompt slice
++    int32_t decode_priority_loss_pct = 10; // target upper bound for generation throughput loss
+ 
+     std::string hostname      = "127.0.0.1";
+     std::string public_path   = "";                                                                         // NOLINT
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index a8a1c09ca..f225b8928 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -29,6 +29,7 @@
+ #include "ggml-cuda/getrows.cuh"
+ #include "ggml-cuda/im2col.cuh"
+ #include "ggml-cuda/mmf.cuh"
++#include "ggml-cuda/mmid.cuh"
+ #include "ggml-cuda/mmq.cuh"
+ #include "ggml-cuda/mmvf.cuh"
+ #include "ggml-cuda/mmvq.cuh"
+@@ -1956,44 +1957,68 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+     const int64_t n_expert_used = ids->ne[0];
+     const int64_t ne_get_rows = ne12 * n_expert_used;
+ 
+-    std::vector<int32_t> ids_to_sorted_host;
+-    ids_to_sorted_host.reserve(2*ne_get_rows);
+-    std::vector<int32_t> ids_from_sorted_host(ne_get_rows);
+-
+     ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), 2*ne_get_rows);
+-
++    int32_t * const ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
++    int32_t * const ids_from_sorted = ids_buf_dev.ptr + 1*ne_get_rows;
+     std::vector<int32_t> tokens_per_expert(ne02);
+ 
+     ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
+     ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), ne2 *n_expert_used* ne0*ts_dst_sorted);
+ 
+-    std::vector<char> ids_host(ggml_nbytes(ids));
+-    CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
++    if (cc == GGML_CUDA_CC_VOLTA && ne12 >= 32) {
++        ggml_cuda_pool_alloc<int32_t> expert_bounds_dev(ctx.pool(), ne02 + 1);
++        std::vector<int32_t> expert_bounds_host(ne02 + 1);
++        {
++        GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
++        const int si1  = ids->nb[1] / ggml_element_size(ids);
++        const int sis1 = nb12 / nb11;
++
++        ggml_cuda_launch_mm_ids_helper(
++            (const int32_t *) ids->data,
++            ids_to_sorted, ids_from_sorted, expert_bounds_dev.ptr,
++            ne02, ne12, n_expert_used, ne11, si1, sis1,
++            /*write_inverse =*/ false, stream, /*write_dst_inverse =*/ true);
++        CUDA_CHECK(cudaGetLastError());
++        }
++
++    CUDA_CHECK(cudaMemcpyAsync(expert_bounds_host.data(), expert_bounds_dev.ptr,
++        (ne02 + 1)*sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+     CUDA_CHECK(cudaStreamSynchronize(stream));
+ 
+-    for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
+-        for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
+-            for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+-                const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
+-                assert(expert_to_use >= 0 && expert_to_use < ne02);
+-                if (expert_to_use == i02) {
+-                    ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
+-                    ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
+-                    tokens_per_expert[i02]++;
+-                    break;
++    GGML_ASSERT(expert_bounds_host[ne02] == ne_get_rows);
++    for (int64_t i02 = 0; i02 < ne02; ++i02) {
++        tokens_per_expert[i02] = expert_bounds_host[i02 + 1] - expert_bounds_host[i02];
++    }
++    } else {
++        std::vector<int32_t> ids_to_sorted_host;
++        ids_to_sorted_host.reserve(2*ne_get_rows);
++        std::vector<int32_t> ids_from_sorted_host(ne_get_rows);
++
++        std::vector<char> ids_host(ggml_nbytes(ids));
++        CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++
++        for (int64_t i02 = 0; i02 < ne02; ++i02) {
++            for (int64_t i12 = 0; i12 < ne12; ++i12) {
++                for (int64_t iex = 0; iex < n_expert_used; ++iex) {
++                    const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
++                    assert(expert_to_use >= 0 && expert_to_use < ne02);
++                    if (expert_to_use == i02) {
++                        ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
++                        ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
++                        tokens_per_expert[i02]++;
++                        break;
++                    }
+                 }
+             }
+         }
+-    }
+-    GGML_ASSERT(ids_to_sorted_host.size() == size_t(ne_get_rows));
+-
+-    ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
++        GGML_ASSERT(ids_to_sorted_host.size() == size_t(ne_get_rows));
+ 
+-    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
++        ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
+ 
+-    const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
+-    const int32_t * ids_from_sorted = ids_buf_dev.ptr + 1*ne_get_rows;
++        CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++    }
+ 
+     get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
+         ne10, nb11, nb12, nb13,
+diff --git a/ggml/src/ggml-cuda/mmid.cu b/ggml/src/ggml-cuda/mmid.cu
+index f80442fbe..bd0df0781 100644
+--- a/ggml/src/ggml-cuda/mmid.cu
++++ b/ggml/src/ggml-cuda/mmid.cu
+@@ -27,7 +27,8 @@ template <int n_expert_used_template>
+ __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
+ static __global__ void mm_ids_helper(
+         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
+-        const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse) {
++        const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1,
++        const bool write_inverse, const bool write_dst_inverse) {
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+     const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
+     const int expert = blockIdx.x;
+@@ -98,12 +99,18 @@ static __global__ void mm_ids_helper(
+         const mm_ids_helper_store store_it = store[itc];
+         const int it       = store_it.it();
+         const int iex_used = store_it.iex_used();
+-        ids_dst[nex_prev + itc] = it*n_expert_used + iex_used;
++        const int idst     = it*n_expert_used + iex_used;
++        const int icompact = nex_prev + itc;
++        if (write_dst_inverse) {
++            ids_dst[idst] = icompact;
++        } else {
++            ids_dst[icompact] = idst;
++        }
+         // ids_src1 holds the forward map, or the inverse map (token slot -> compact row) for quant dedup
+         if (write_inverse) {
+-            ids_src1[it*n_expert_used + iex_used] = nex_prev + itc;
++            ids_src1[idst] = icompact;
+         } else {
+-            ids_src1[nex_prev + itc] = it*sis1 + iex_used % nchannels_y;
++            ids_src1[icompact] = it*sis1 + iex_used % nchannels_y;
+         }
+     }
+ 
+@@ -123,7 +130,8 @@ static __global__ void mm_ids_helper(
+ template <int n_expert_used_template>
+ static void launch_mm_ids_helper(
+         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
+-        const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
++        const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1,
++        const bool write_inverse, const bool write_dst_inverse, cudaStream_t stream) {
+     GGML_ASSERT(n_tokens          < (1 << 22) && "too few bits in mm_ids_helper_store");
+     GGML_ASSERT(n_expert_used_var < (1 << 10) && "too few bits in mm_ids_helper_store");
+ 
+@@ -137,33 +145,34 @@ static void launch_mm_ids_helper(
+     const size_t nbytes_shared = n_tokens*sizeof(mm_ids_helper_store);
+     GGML_ASSERT(nbytes_shared <= smpbo);
+     mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
+-        (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse);
++        (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse, write_dst_inverse);
+ }
+ 
+ void ggml_cuda_launch_mm_ids_helper(
+         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
+-        const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
++        const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int si1, const int sis1,
++        const bool write_inverse, cudaStream_t stream, const bool write_dst_inverse) {
+     switch (n_expert_used) {
+         case  2:
+-            launch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
++            launch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, write_dst_inverse, stream);
+             break;
+         case  4:
+-            launch_mm_ids_helper< 4>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
++            launch_mm_ids_helper< 4>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, write_dst_inverse, stream);
+             break;
+         case  6:
+-            launch_mm_ids_helper< 6>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
++            launch_mm_ids_helper< 6>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, write_dst_inverse, stream);
+             break;
+         case  8:
+-            launch_mm_ids_helper< 8>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
++            launch_mm_ids_helper< 8>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, write_dst_inverse, stream);
+             break;
+         case 16:
+-            launch_mm_ids_helper<16>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
++            launch_mm_ids_helper<16>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, write_dst_inverse, stream);
+             break;
+         case 32:
+-            launch_mm_ids_helper<32>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
++            launch_mm_ids_helper<32>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, write_dst_inverse, stream);
+             break;
+         default:
+-            launch_mm_ids_helper< 0>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
++            launch_mm_ids_helper< 0>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, write_dst_inverse, stream);
+             break;
+     }
+ }
+diff --git a/ggml/src/ggml-cuda/mmid.cuh b/ggml/src/ggml-cuda/mmid.cuh
+index 74c2db433..dc7e16846 100644
+--- a/ggml/src/ggml-cuda/mmid.cuh
++++ b/ggml/src/ggml-cuda/mmid.cuh
+@@ -2,4 +2,5 @@
+ 
+ void ggml_cuda_launch_mm_ids_helper(
+         const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,
+-        int n_experts, int n_tokens, int n_expert_used, int nchannels_y, int si1, int sis1, bool write_inverse, cudaStream_t stream);
++        int n_experts, int n_tokens, int n_expert_used, int nchannels_y, int si1, int sis1, bool write_inverse,
++        cudaStream_t stream, bool write_dst_inverse = false);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 1293c8640..77dec6ebe 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -863,6 +863,9 @@ private:
+     int trace = 0;
+     int slots_debug = 0;
+     int n_empty_consecutive = 0;
++    int decode_priority_steps_remaining = 0;
++    std::map<int64_t, double> decode_priority_decode_us_ewma;
++    double decode_priority_prefill_us_per_token_ewma = 0.0;
+ 
+     std::unique_ptr<server_prompt_cache> prompt_cache;
+ 
+@@ -3034,15 +3037,69 @@ private:
+         int32_t n_batch  = llama_n_batch(ctx_tgt);
+         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+ 
++        bool allow_pending_prompts = true;
++        int32_t prompt_batch_limit = n_batch;
++        bool fair_share_pending_prompts = false;
++
++        if (params_base.decode_priority && !generating.empty()) {
++            if (decode_priority_steps_remaining > 0) {
++                allow_pending_prompts = false;
++                decode_priority_steps_remaining--;
++            } else {
++                int32_t prompt_budget = params_base.decode_priority_prefill;
++                const int64_t decode_key = (int64_t(generating.size()) << 32) | uint32_t(batch.size());
++                const auto baseline = decode_priority_decode_us_ewma.find(decode_key);
++
++                if (baseline != decode_priority_decode_us_ewma.end() &&
++                    decode_priority_prefill_us_per_token_ewma > 0.0) {
++                    const double loss = params_base.decode_priority_loss_pct / 100.0;
++                    const double baseline_window_us = baseline->second * (params_base.decode_priority_steps + 1);
++                    const double prompt_budget_us = baseline_window_us * loss / (1.0 - loss);
++                    prompt_budget = int32_t(prompt_budget_us / decode_priority_prefill_us_per_token_ewma);
++                } else {
++                    // Conservative start until a matching decode-only batch and a mixed batch have been measured.
++                    const int32_t n_gen = std::max<int32_t>(1, generating.size());
++                    prompt_budget = params_base.decode_priority_prefill / (n_gen * n_gen);
++                }
++
++                prompt_budget = std::clamp(
++                    prompt_budget,
++                    std::min(params_base.decode_priority_prefill_min, params_base.decode_priority_prefill),
++                    params_base.decode_priority_prefill);
++                const char * volta_gpu_route = getenv("GGML_CUDA_VOLTA_MOE_GPU_ROUTE");
++                if (volta_gpu_route != nullptr && atoi(volta_gpu_route) != 0 && generating.size() >= 3) {
++                    const int32_t floor = std::min(params_base.decode_priority_prefill_min, params_base.decode_priority_prefill);
++                    prompt_budget = std::max(floor, prompt_budget * 3 / 4);
++                }
++                prompt_batch_limit = std::min(
++                    n_batch,
++                    batch.size() + prompt_budget);
++                fair_share_pending_prompts = true;
++                decode_priority_steps_remaining = params_base.decode_priority_steps;
++            }
++        } else if (generating.empty()) {
++            decode_priority_steps_remaining = 0;
++        }
++
+         auto & alora_scale       = batch.alora_scale;
+         auto & alora_disabled_id = batch.alora_disabled_id;
+ 
+         // next, batch any pending prompts without exceeding n_batch
+-        if (params_base.cont_batching || batch.size() == 0) {
++        if (allow_pending_prompts && (params_base.cont_batching || batch.size() == 0)) {
+             bool add_ok = true; // false means the batch is full, skip remaining slots
++            int32_t pending_prompt_slots = 0;
++
++            if (fair_share_pending_prompts) {
++                for (const auto & slot : slots) {
++                    if (slot.is_processing() &&
++                        (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED)) {
++                        pending_prompt_slots++;
++                    }
++                }
++            }
+ 
+             iterate(slots, [&](server_slot & slot) {
+-                if (!add_ok || batch.size() >= n_batch) {
++                if (!add_ok || batch.size() >= prompt_batch_limit) {
+                     return; // batch is full, skip remaining slots
+                 }
+ 
+@@ -3067,6 +3124,16 @@ private:
+ 
+                     // used to determine the number of tokens added to the batch for the current slot
+                     const auto n_tokens_prev = batch.size();
++                    int32_t slot_prompt_batch_limit = prompt_batch_limit;
++
++                    if (fair_share_pending_prompts && pending_prompt_slots > 0) {
++                        const int32_t budget_remaining = prompt_batch_limit - batch.size();
++                        const int32_t slot_quota = std::max<int32_t>(
++                            1,
++                            (budget_remaining + pending_prompt_slots - 1) / pending_prompt_slots);
++                        slot_prompt_batch_limit = std::min(prompt_batch_limit, batch.size() + slot_quota);
++                        pending_prompt_slots--;
++                    }
+ 
+                     // TODO: maybe move branch to outside of this loop in the future
+                     if (slot.state == SLOT_STATE_STARTED) {
+@@ -3451,7 +3518,7 @@ private:
+                     const auto last_user_pos = spans.last_user_message_pos();
+ 
+                     // add prompt tokens for processing in the current batch
+-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
++                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < slot_prompt_batch_limit) {
+                         // get next token to process
+                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
+                         if (cur_tok == LLAMA_TOKEN_NULL) {
+@@ -3579,6 +3646,19 @@ private:
+ 
+         metrics_pre_decode();
+ 
++        int32_t n_prompt_tokens_batch = 0;
++        int32_t n_decode_tokens_batch = 0;
++        std::set<int32_t> decode_slot_ids;
++
++        for (int i = off; i < off + batch_view.n_tokens; ++i) {
++            if (batch.tokens[i].is_prompt) {
++                n_prompt_tokens_batch++;
++            } else {
++                n_decode_tokens_batch++;
++                decode_slot_ids.insert(batch.tokens[i].id_slot);
++            }
++        }
++
+         if (batch.size() == 0) {
+             SRV_WRN("%s", "no tokens to decode\n");
+ 
+@@ -3666,6 +3746,26 @@ private:
+         } else {
+             // success, apply batch metrics
+             metrics_post_decode(off, batch_view.n_tokens, has_output);
++
++            if (params_base.decode_priority && has_output && n_decode_tokens_batch > 0) {
++                const double elapsed_us = ggml_time_us() - t_decode_start;
++                const int64_t decode_key = (int64_t(decode_slot_ids.size()) << 32) | uint32_t(n_decode_tokens_batch);
++
++                if (n_prompt_tokens_batch == 0) {
++                    auto & baseline_us = decode_priority_decode_us_ewma[decode_key];
++                    baseline_us = baseline_us == 0.0 ? elapsed_us : 0.85 * baseline_us + 0.15 * elapsed_us;
++                } else {
++                    const auto baseline = decode_priority_decode_us_ewma.find(decode_key);
++                    if (baseline != decode_priority_decode_us_ewma.end() && elapsed_us > baseline->second) {
++                        const double sample_us_per_token =
++                            (elapsed_us - baseline->second) / n_prompt_tokens_batch;
++                        decode_priority_prefill_us_per_token_ewma =
++                            decode_priority_prefill_us_per_token_ewma == 0.0
++                                ? sample_us_per_token
++                                : 0.75 * decode_priority_prefill_us_per_token_ewma + 0.25 * sample_us_per_token;
++                    }
++                }
++            }
+         }
+ 
+         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]

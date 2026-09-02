@@ -1,6 +1,8 @@
-# llama.cpp Decode-Priority Scheduler
+# llama.cpp Volta GPU Optimizer
 
-An experimental `llama.cpp` server patch that protects active generation slots from long prompt-prefill batches. V2 adds an adaptive prompt budget and fair sharing between concurrent prefills.
+An experimental `llama.cpp` optimization series dedicated exclusively to single-GPU NVIDIA Volta systems (GV100 / SM70). Its goal is to improve useful performance everywhere: isolated prefill, isolated generation, and mixed concurrent workloads, without reducing model or KV-cache quality.
+
+V2 protects active generation slots from long prompt-prefill batches. V4 additionally accelerates MoE expert routing on SM70 while preserving the V2 generation policy and the isolated-generation baseline.
 
 The target workload is one GPU serving several concurrent agents: some slots are already decoding while another slot starts a large prompt. The stock continuous-batching scheduler can admit a large amount of prefill work into the next graph, causing visible stalls on the decoding slots. This patch adds an opt-in time-slicing policy.
 
@@ -11,9 +13,34 @@ Tested on:
 - Qwen3.6 35B-A3B MTP, GGUF Q4_K_M
 - four independent 131,072-token slots
 
-## V2 status
+## V4 status
 
-V2 is the recommended version. It is running in production on the test system and was validated with cold 50k-token prompts under 1+1, 3+1, and 2+2 mixed workloads. V1 remains available as [decode-priority.patch](decode-priority.patch) for comparison; new deployments should use [decode-priority-v2.patch](decode-priority-v2.patch).
+V4 is the recommended version for NVIDIA GV100/SM70 MoE workloads. It is running in production on the test system and was validated against V2 with cold 20k- and 50k-token mixed workloads. V2 remains available as [decode-priority-v2.patch](decode-priority-v2.patch); new Volta deployments should use [decode-priority-v4.patch](decode-priority-v4.patch).
+
+V4 keeps the same model weights, GGUF quantization, KV-cache types, and matrix-multiplication paths. Deterministic validation produced identical output for all 1,024 generated tokens after a 20k-token prompt.
+
+## Project scope
+
+- NVIDIA Volta only: GV100 / CUDA architecture SM70;
+- one GPU per server process;
+- dense and MoE models, with current V4 priority on MoE prefill;
+- single-task use: prefill alone or generation alone;
+- multitask use: concurrent generations and prefills;
+- higher useful throughput and better concurrency without any quality reduction.
+
+Other GPU architectures, multi-GPU execution, and hardware-specific autotuning are outside the current scope.
+
+## Install
+
+For a clean V4 build on Linux:
+
+```bash
+git clone https://github.com/ruizette34/llama.cpp-volta-gpu-optimizer.git
+cd llama.cpp-volta-gpu-optimizer
+bash install.sh v4
+```
+
+The installer also accepts `v1` and `v2`, uses separate source/build directories, and refuses to overwrite an existing path. See [INSTALL.md](INSTALL.md) for requirements, manual installation, systemd templates, verification, rollback, and the convention for future releases.
 
 ## What it adds
 
@@ -31,6 +58,8 @@ When no slot is decoding, prompt prefill can use the normal full batch. When at 
 
 The feature is disabled by default, so applying the patch alone does not change existing behavior.
 
+On SM70, V4 moves large-batch MoE expert-ID grouping from the CPU to an existing CUDA helper. It creates the forward and inverse routing maps in one GPU pass and keeps the original CPU route for batches below 32 tokens. When three or more slots are generating, setting `GGML_CUDA_VOLTA_MOE_GPU_ROUTE=1` also applies a conservative prompt-slice guard to protect decoding.
+
 ## Recommended V100 starting point
 
 ```text
@@ -46,6 +75,19 @@ The feature is disabled by default, so applying the patch alone does not change 
 This profile deliberately prioritizes generation latency. Large prefills take longer than they would alone while active decode slots are protected.
 
 ## Results
+
+### V4 Volta MoE validation
+
+- Isolated prefill: +34.2% at 8k and +30.3% at 20k versus V2.
+- Three generations plus one prefill: +12.9% at 20k with fixed slots and +13% to +20% across cold 50k A/B orders.
+- Fixed-slot 20k mixed generation aggregate: +1.2% versus V2.
+- Isolated generation: +0.37% across six candidate-first repetitions.
+- Quality gate: 1,024/1,024 generated tokens identical after a 20k prompt.
+- No quantization or KV-cache change; no thermal-throttling event.
+
+Nsight Systems on one 8k prefill showed 984 fewer CUDA copies and synchronizations. The per-routing copy fell from 1,047,584 bytes to 1,028 bytes, and GPU-active share of the captured interval rose from 56.4% to 71.6%.
+
+See [BENCHMARK-V4.md](BENCHMARK-V4.md) for the protocol, measurements, and limitations.
 
 ### One hot generation plus one cold 20k prefill
 
@@ -81,13 +123,13 @@ The server was restarted before these tests to clear the RAM prompt cache. Every
 
 See [BENCHMARK-50K.md](BENCHMARK-50K.md) for controls, server/effective throughput, latency percentiles, GPU measurements, and test interpretation.
 
-## Apply and build
+## Manual apply and build
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp.git
 cd llama.cpp
 git checkout 3af988fabcf79fd81f8720505e684d2aa5bfc786
-git apply ../decode-priority-v2.patch
+git apply ../decode-priority-v4.patch
 
 cmake -S . -B build-decode-priority -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
@@ -103,7 +145,7 @@ Run `build-decode-priority/bin/llama-server --help` and verify that the five `de
 
 ## Example configuration
 
-The [V2 systemd drop-in example](95-decode-priority-v2.conf) shows how to override an existing `llama-server.service`. Replace every placeholder before using it. The original V1 example is retained for reference.
+The [V4 systemd drop-in example](99-volta-moe-v4.conf) shows how to enable the Volta MoE route and scheduler guard. Replace every placeholder before using it. The V1 and V2 examples remain available for comparison.
 
 ## Tuning
 
@@ -115,7 +157,7 @@ The [V2 systemd drop-in example](95-decode-priority-v2.conf) shows how to overri
 
 ## Status and limitations
 
-This is an experimental out-of-tree patch, not an upstream `llama.cpp` feature. It was validated on one V100 workload and should be benchmarked again for other GPUs, models, context layouts, speculative decoding settings, and upstream commits.
+This is an experimental out-of-tree patch, not an upstream `llama.cpp` feature. V4 is intentionally limited to GV100/SM70 for the new GPU-routing path. It was validated on one V100 workload and should be benchmarked again for other Volta cards, models, context layouts, speculative decoding settings, and upstream commits.
 
 The patch uses server-wide adaptive measurements. The requested loss percentage is a scheduling target, not a hard real-time guarantee. It does not implement deadlines, per-request priorities, or preemptible CUDA graphs.
 
