@@ -19,6 +19,16 @@ V4 is the recommended version for NVIDIA GV100/SM70 MoE workloads. It is running
 
 V4 keeps the same model weights, GGUF quantization, KV-cache types, and matrix-multiplication paths. Deterministic validation produced identical output for all 1,024 generated tokens after a 20k-token prompt.
 
+## Stable release names
+
+| Tag | Release name | Main contribution |
+|---|---|---|
+| `v1.0.0` | Volta GPU Optimizer V1 — Decode Priority | Fixed prefill time-slicing to protect active generation |
+| `v2.0.0` | Volta GPU Optimizer V2 — Adaptive Concurrency | Adaptive prompt budget and fair concurrent-prefill sharing |
+| `v4.0.0` | Volta GPU Optimizer V4 — MoE GPU Routing | SM70 GPU-side expert routing plus the V2 scheduler |
+
+V3 was experimental and is not a stable release. Historical patch filenames are retained so existing links and installation instructions continue to work.
+
 ## Project scope
 
 - NVIDIA Volta only: GV100 / CUDA architecture SM70;

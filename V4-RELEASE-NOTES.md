@@ -1,4 +1,4 @@
-# llama.cpp Volta GPU Optimizer V4
+# Volta GPU Optimizer V4 — MoE GPU Routing
 
 V4 accelerates MoE prefill on single-GPU NVIDIA Volta systems while preserving the V2 decode-priority scheduler, isolated-generation performance, and model quality. The project targets GV100/SM70 exclusively and covers both isolated and concurrent workloads.
 

@@ -4,13 +4,15 @@ This project targets one NVIDIA Volta GPU (GV100 / SM70) per `llama-server` proc
 
 ## Choose a version
 
-| Version | Patch | Intended use |
-|---|---|---|
-| V1 | `decode-priority.patch` | Original fixed decode-priority scheduler |
-| V2 | `decode-priority-v2.patch` | Adaptive scheduler and concurrent-prefill fairness |
-| V4 | `decode-priority-v4.patch` | Recommended: V2 plus SM70 MoE prefill acceleration |
+| Version | Stable release name | Patch | Intended use |
+|---|---|---|---|
+| V1 | Volta GPU Optimizer V1 — Decode Priority | `decode-priority.patch` | Original fixed decode-priority scheduler |
+| V2 | Volta GPU Optimizer V2 — Adaptive Concurrency | `decode-priority-v2.patch` | Adaptive scheduler and concurrent-prefill fairness |
+| V4 | Volta GPU Optimizer V4 — MoE GPU Routing | `decode-priority-v4.patch` | Recommended: V2 plus SM70 MoE prefill acceleration |
 
 V3 was an experimental branch and is intentionally not published as an installable release.
+
+The older patch filenames remain unchanged for backward compatibility. Release titles, documentation, and future versions follow the `Volta GPU Optimizer Vn — Feature` convention.
 
 ## Requirements
 
